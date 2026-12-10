@@ -415,6 +415,92 @@ main() {
     fi
     set_tf_vars
 
+    # Non-admin principal read test (issue #57)
+    log_info "Test: Non-admin principal reading mssql_azuread_user & mssql_sql_users (issue #57)..."
+    local non_admin_user="e2e_non_admin"
+    local non_admin_pass="Tr!ck9#Zx7Qm2Lp8W"
+    local non_admin_dir
+    non_admin_dir=$(mktemp -d)
+
+    run_sql "$SQL_HOST" "$SQL_USER" "$SQL_PASSWORD" "master" \
+        "CREATE LOGIN [$non_admin_user] WITH PASSWORD = '$non_admin_pass'; CREATE USER [$non_admin_user] FOR LOGIN [$non_admin_user];" >/dev/null 2>&1 || true
+    run_sql "$SQL_HOST" "$SQL_USER" "$SQL_PASSWORD" "$DB_NAME" \
+        "CREATE USER [$non_admin_user] FOR LOGIN [$non_admin_user]; ALTER ROLE [db_datareader] ADD MEMBER [$non_admin_user]; GRANT VIEW DEFINITION TO [$non_admin_user];" >/dev/null 2>&1 || true
+
+    cat > "$non_admin_dir/main.tf" <<EOF
+terraform {
+  required_providers {
+    mssql = {
+      source  = "$PROVIDER_NAME"
+      version = "~> 1.0"
+    }
+  }
+}
+
+provider "mssql" {
+  hostname = "$SQL_HOST"
+  port     = 1433
+  sql_auth {
+    username = "$non_admin_user"
+    password = "$non_admin_pass"
+  }
+}
+
+resource "mssql_azuread_user" "mi" {
+  database_name  = "$DB_NAME"
+  name           = "$MI_NAME"
+  default_schema = "dbo"
+}
+
+resource "mssql_sql_user" "no_login" {
+  database_name  = "$DB_NAME"
+  name           = "e2e_no_login"
+  default_schema = "dbo"
+}
+
+data "mssql_azuread_user" "mi" {
+  database_name = "$DB_NAME"
+  name          = "$MI_NAME"
+}
+
+data "mssql_sql_users" "all" {
+  database_name = "$DB_NAME"
+}
+EOF
+
+    if [ -n "$GROUP_NAME" ]; then
+        cat >> "$non_admin_dir/main.tf" <<EOF
+
+resource "mssql_azuread_user" "group" {
+  database_name  = "$DB_NAME"
+  name           = "$GROUP_NAME"
+  default_schema = "dbo"
+}
+
+data "mssql_azuread_user" "group" {
+  database_name = "$DB_NAME"
+  name          = "$GROUP_NAME"
+}
+EOF
+    fi
+
+    local import_ok=true
+    terraform -chdir="$non_admin_dir" import mssql_azuread_user.mi "$DB_NAME/$MI_NAME" >/dev/null 2>&1 || import_ok=false
+    terraform -chdir="$non_admin_dir" import mssql_sql_user.no_login "$DB_NAME/e2e_no_login" >/dev/null 2>&1 || import_ok=false
+    if [ -n "$GROUP_NAME" ]; then
+        terraform -chdir="$non_admin_dir" import mssql_azuread_user.group "$DB_NAME/$GROUP_NAME" >/dev/null 2>&1 || import_ok=false
+    fi
+
+    if [ "$import_ok" = true ] && terraform -chdir="$non_admin_dir" plan -detailed-exitcode >/dev/null 2>&1; then
+        log_record "Non-Admin Read: mssql_azuread_user & mssql_sql_users plan (issue #57)" "PASS"
+    else
+        log_record "Non-Admin Read: mssql_azuread_user & mssql_sql_users plan (issue #57)" "FAIL"
+    fi
+
+    rm -rf "$non_admin_dir"
+    run_sql "$SQL_HOST" "$SQL_USER" "$SQL_PASSWORD" "$DB_NAME" "DROP USER IF EXISTS [$non_admin_user];" >/dev/null 2>&1 || true
+    run_sql "$SQL_HOST" "$SQL_USER" "$SQL_PASSWORD" "master" "DROP USER IF EXISTS [$non_admin_user]; DROP LOGIN IF EXISTS [$non_admin_user];" >/dev/null 2>&1 || true
+
     # =========================================================================
     # PHASE 5: DRIFT RECOVERY TESTS
     # =========================================================================
