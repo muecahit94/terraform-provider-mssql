@@ -4,8 +4,15 @@
 package mssql
 
 import (
+	"context"
+	"database/sql"
+	"database/sql/driver"
+	"errors"
+	"io"
 	"strings"
 	"testing"
+
+	mssqldb "github.com/microsoft/go-mssqldb"
 )
 
 func TestUserPrincipalTypes(t *testing.T) {
@@ -96,4 +103,178 @@ func TestAzureADUserStatementRejectsInvalidInput(t *testing.T) {
 			t.Errorf("%s: azureADUserStatement() = %q, want an error", tt.name, got)
 		}
 	}
+}
+
+type stubQueryFunc func(query string, args []driver.NamedValue) (driver.Rows, error)
+
+type stubConnector struct {
+	query stubQueryFunc
+}
+
+func (c stubConnector) Connect(context.Context) (driver.Conn, error) {
+	return stubConn(c), nil
+}
+
+func (c stubConnector) Driver() driver.Driver { return nil }
+
+type stubConn struct {
+	query stubQueryFunc
+}
+
+func (c stubConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New("not implemented") }
+func (c stubConn) Close() error                        { return nil }
+func (c stubConn) Begin() (driver.Tx, error)           { return nil, errors.New("not implemented") }
+func (c stubConn) QueryContext(_ context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	return c.query(query, args)
+}
+
+type stubRows struct {
+	cols []string
+	data [][]driver.Value
+	idx  int
+}
+
+func (r *stubRows) Columns() []string { return r.cols }
+func (r *stubRows) Close() error      { return nil }
+func (r *stubRows) Next(dest []driver.Value) error {
+	if r.idx >= len(r.data) {
+		return io.EOF
+	}
+	copy(dest, r.data[r.idx])
+	r.idx++
+	return nil
+}
+
+func TestNeedsLoginLookup(t *testing.T) {
+	sid := []byte{1, 2, 3, 4}
+	tests := []struct {
+		name string
+		user *User
+		want bool
+	}{
+		{"nil user", nil, false},
+		{"already has login name", &User{AuthenticationType: AuthenticationTypeInstance, LoginName: "app_login", sid: sid}, false},
+		{"empty sid", &User{AuthenticationType: AuthenticationTypeInstance}, false},
+		{"entra id external user", &User{Type: AzureADUserType, AuthenticationType: AuthenticationTypeExternal, sid: sid}, false},
+		{"entra id external group", &User{Type: AzureADGroupType, AuthenticationType: AuthenticationTypeExternal, sid: sid}, false},
+		{"without login user", &User{Type: "S", AuthenticationType: AuthenticationTypeNone, sid: sid}, false},
+		{"windows user", &User{Type: "U", AuthenticationType: "WINDOWS", sid: sid}, false},
+		{"sql instance user missing login name", &User{Type: "S", AuthenticationType: AuthenticationTypeInstance, sid: sid}, true},
+	}
+	for _, tt := range tests {
+		if got := needsLoginLookup(tt.user); got != tt.want {
+			t.Errorf("%s: needsLoginLookup() = %v, want %v", tt.name, got, tt.want)
+		}
+	}
+}
+
+func TestFillLoginNameSkipsNonInstanceUsers(t *testing.T) {
+	sid := []byte{1, 2, 3, 4}
+	for _, authType := range []string{AuthenticationTypeExternal, AuthenticationTypeNone, "WINDOWS", ""} {
+		t.Run("auth_"+authType, func(t *testing.T) {
+			queries := 0
+			db := sql.OpenDB(stubConnector{query: func(string, []driver.NamedValue) (driver.Rows, error) {
+				queries++
+				return nil, mssqldb.Error{Number: sqlErrPermissionDenied, Message: "SELECT permission was denied on sys.sql_logins"}
+			}})
+			defer db.Close()
+
+			c := &Client{db: db}
+			user := &User{Name: "sg-example", Type: AzureADGroupType, AuthenticationType: authType, sid: sid}
+			if err := c.fillLoginName(context.Background(), user); err != nil {
+				t.Fatalf("fillLoginName() unexpected error: %v", err)
+			}
+			if queries != 0 {
+				t.Errorf("expected 0 queries to sys.sql_logins for AuthenticationType=%q, got %d", authType, queries)
+			}
+		})
+	}
+}
+
+func TestFillLoginNameInstanceUser(t *testing.T) {
+	sid := []byte{1, 2, 3, 4}
+
+	t.Run("resolves login name", func(t *testing.T) {
+		db := sql.OpenDB(stubConnector{query: func(query string, _ []driver.NamedValue) (driver.Rows, error) {
+			if !strings.Contains(query, "sys.sql_logins") {
+				t.Fatalf("unexpected query: %s", query)
+			}
+			return &stubRows{cols: []string{"name"}, data: [][]driver.Value{{"app_login"}}}, nil
+		}})
+		defer db.Close()
+
+		c := &Client{db: db}
+		user := &User{Name: "app_user", Type: "S", AuthenticationType: AuthenticationTypeInstance, sid: sid}
+		if err := c.fillLoginName(context.Background(), user); err != nil {
+			t.Fatalf("fillLoginName() unexpected error: %v", err)
+		}
+		if user.LoginName != "app_login" {
+			t.Errorf("user.LoginName = %q, want %q", user.LoginName, "app_login")
+		}
+	})
+
+	t.Run("orphaned instance user returns nil", func(t *testing.T) {
+		db := sql.OpenDB(stubConnector{query: func(string, []driver.NamedValue) (driver.Rows, error) {
+			return &stubRows{cols: []string{"name"}}, nil
+		}})
+		defer db.Close()
+
+		c := &Client{db: db}
+		user := &User{Name: "orphaned_user", Type: "S", AuthenticationType: AuthenticationTypeInstance, sid: sid}
+		if err := c.fillLoginName(context.Background(), user); err != nil {
+			t.Fatalf("fillLoginName() unexpected error: %v", err)
+		}
+		if user.LoginName != "" {
+			t.Errorf("user.LoginName = %q, want empty", user.LoginName)
+		}
+	})
+
+	t.Run("returns permission denied for GetUser", func(t *testing.T) {
+		db := sql.OpenDB(stubConnector{query: func(string, []driver.NamedValue) (driver.Rows, error) {
+			return nil, mssqldb.Error{Number: sqlErrPermissionDenied, Message: "The SELECT permission was denied on the object 'sql_logins', database 'master', schema 'sys'."}
+		}})
+		defer db.Close()
+
+		c := &Client{db: db}
+		user := &User{Name: "app_user", Type: "S", AuthenticationType: AuthenticationTypeInstance, sid: sid}
+		err := c.fillLoginName(context.Background(), user)
+		if err == nil || !isPermissionDenied(err) {
+			t.Fatalf("fillLoginName() err = %v, want permission denied", err)
+		}
+	})
+}
+
+func TestFillListLoginNames(t *testing.T) {
+	sid := []byte{1, 2, 3, 4}
+
+	t.Run("ignores permission denied on sql_logins when listing users", func(t *testing.T) {
+		db := sql.OpenDB(stubConnector{query: func(string, []driver.NamedValue) (driver.Rows, error) {
+			return nil, mssqldb.Error{Number: sqlErrPermissionDenied, Message: "SELECT permission was denied"}
+		}})
+		defer db.Close()
+
+		c := &Client{db: db}
+		users := []User{
+			{Name: "dbo", Type: "S", AuthenticationType: AuthenticationTypeInstance, sid: sid},
+			{Name: "sg-example", Type: AzureADGroupType, AuthenticationType: AuthenticationTypeExternal, sid: sid},
+		}
+		if err := c.fillListLoginNames(context.Background(), users); err != nil {
+			t.Fatalf("fillListLoginNames() unexpected error: %v", err)
+		}
+	})
+
+	t.Run("propagates non-permission errors", func(t *testing.T) {
+		db := sql.OpenDB(stubConnector{query: func(string, []driver.NamedValue) (driver.Rows, error) {
+			return nil, mssqldb.Error{Number: 1205, Message: "deadlock"}
+		}})
+		defer db.Close()
+
+		c := &Client{db: db}
+		users := []User{
+			{Name: "dbo", Type: "S", AuthenticationType: AuthenticationTypeInstance, sid: sid},
+		}
+		if err := c.fillListLoginNames(context.Background(), users); err == nil {
+			t.Fatal("fillListLoginNames() expected error, got nil")
+		}
+	})
 }

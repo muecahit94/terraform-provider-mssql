@@ -615,6 +615,111 @@ phase_drift_recovery() {
     return 0
 }
 
+# Phase 5b: Non-Admin Read (Issue #57)
+phase_non_admin_read() {
+    log_header "PHASE 5b: NON-ADMIN READ TESTS (ISSUE #57)"
+
+    local non_admin_user="e2e_non_admin"
+    local non_admin_pass="NonAdminP@ssw0rd123!"
+    local non_admin_dir
+    non_admin_dir=$(mktemp -d)
+
+    # Create a non-admin login denied SELECT on master.sys.sql_logins, a WITHOUT LOGIN user (NONE),
+    # and an orphaned SQL user (INSTANCE without server_principals row) to exercise both paths.
+    run_sql "
+        IF SUSER_ID('$non_admin_user') IS NOT NULL DROP LOGIN [$non_admin_user];
+        CREATE LOGIN [$non_admin_user] WITH PASSWORD = '$non_admin_pass';
+        CREATE USER [$non_admin_user] FOR LOGIN [$non_admin_user];
+        DENY SELECT ON sys.sql_logins TO [$non_admin_user];
+        IF SUSER_ID('e2e_tmp_orphan_login') IS NOT NULL DROP LOGIN [e2e_tmp_orphan_login];
+        CREATE LOGIN [e2e_tmp_orphan_login] WITH PASSWORD = '$non_admin_pass';
+    " "master" >/dev/null 2>&1
+
+    run_sql "
+        IF USER_ID('$non_admin_user') IS NOT NULL DROP USER [$non_admin_user];
+        CREATE USER [$non_admin_user] FOR LOGIN [$non_admin_user];
+        ALTER ROLE [db_datareader] ADD MEMBER [$non_admin_user];
+        GRANT VIEW DEFINITION TO [$non_admin_user];
+        IF USER_ID('e2e_no_login_ro') IS NOT NULL DROP USER [e2e_no_login_ro];
+        CREATE USER [e2e_no_login_ro] WITHOUT LOGIN;
+        IF USER_ID('e2e_orphan_ro') IS NOT NULL DROP USER [e2e_orphan_ro];
+        CREATE USER [e2e_orphan_ro] FOR LOGIN [e2e_tmp_orphan_login];
+    " "application_db" >/dev/null 2>&1
+
+    run_sql "DROP LOGIN [e2e_tmp_orphan_login];" "master" >/dev/null 2>&1
+
+    cat > "$non_admin_dir/main.tf" <<EOF
+terraform {
+  required_providers {
+    mssql = {
+      source  = "$PROVIDER_NAME"
+      version = "~> 1.0"
+    }
+  }
+}
+
+provider "mssql" {
+  hostname = "$SQL_HOST"
+  port     = $SQL_PORT
+  sql_auth {
+    username = "$non_admin_user"
+    password = "$non_admin_pass"
+  }
+}
+
+resource "mssql_sql_user" "no_login" {
+  database_name  = "application_db"
+  name           = "e2e_no_login_ro"
+  default_schema = "dbo"
+}
+
+data "mssql_sql_users" "all" {
+  database_name = "application_db"
+}
+EOF
+
+    local rc=0
+    terraform -chdir="$non_admin_dir" import mssql_sql_user.no_login application_db/e2e_no_login_ro >/dev/null 2>&1 || rc=$?
+    if [[ $rc -eq 0 ]]; then
+        record_test "Non-Admin Read: import WITHOUT LOGIN user succeeds without sys.sql_logins" "PASS"
+    else
+        record_test "Non-Admin Read: import WITHOUT LOGIN user succeeds without sys.sql_logins" "FAIL"
+    fi
+
+    rc=0
+    terraform -chdir="$non_admin_dir" plan -detailed-exitcode >/dev/null 2>&1 || rc=$?
+    if [[ $rc -eq 0 ]]; then
+        record_test "Non-Admin Read: plan & ListUsers with Msg 229 succeed (Issue #57)" "PASS"
+    else
+        log_error "Expected terraform plan -detailed-exitcode to exit 0, got $rc"
+        record_test "Non-Admin Read: plan & ListUsers with Msg 229 succeed (Issue #57)" "FAIL"
+    fi
+
+    # Negative check: reading a single INSTANCE user without sys.sql_logins permission must fail
+    # rather than silently corrupting login_name to null.
+    cat >> "$non_admin_dir/main.tf" <<EOF
+
+resource "mssql_sql_user" "orphan" {
+  database_name = "application_db"
+  name          = "e2e_orphan_ro"
+}
+EOF
+    local orphan_err
+    orphan_err=$(terraform -chdir="$non_admin_dir" import mssql_sql_user.orphan application_db/e2e_orphan_ro 2>&1 || true)
+    if echo "$orphan_err" | grep -qi "permission was denied"; then
+        record_test "Non-Admin Read: INSTANCE user still surfaces sys.sql_logins denial" "PASS"
+    else
+        log_error "Expected permission denied error for INSTANCE user, got: $orphan_err"
+        record_test "Non-Admin Read: INSTANCE user still surfaces sys.sql_logins denial" "FAIL"
+    fi
+
+    rm -rf "$non_admin_dir"
+    run_sql "DROP USER IF EXISTS [e2e_orphan_ro]; DROP USER IF EXISTS [e2e_no_login_ro]; DROP USER IF EXISTS [$non_admin_user];" "application_db" >/dev/null 2>&1 || true
+    run_sql "DROP USER IF EXISTS [$non_admin_user]; DROP LOGIN IF EXISTS [$non_admin_user];" "master" >/dev/null 2>&1 || true
+
+    return 0
+}
+
 
 # Phase 6: Cleanup
 phase_cleanup() {
@@ -701,6 +806,7 @@ main() {
     phase_data_sources || true
     phase_provider_example || true
     phase_drift_recovery || true
+    phase_non_admin_read || true
     phase_cleanup
 
     # Print summary

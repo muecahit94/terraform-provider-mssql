@@ -7,8 +7,11 @@ import (
 	"context"
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strings"
+
+	mssqldb "github.com/microsoft/go-mssqldb"
 )
 
 // userPrincipalTypes are the sys.database_principals types managed as users:
@@ -86,10 +89,29 @@ func scanUser(s interface{ Scan(dest ...any) error }) (*User, error) {
 	return &user, nil
 }
 
+// sqlErrPermissionDenied is SQL Server error 229: SELECT/EXECUTE/etc. permission was denied on an object.
+const sqlErrPermissionDenied = 229
+
+// needsLoginLookup reports whether a user may have a SQL login in master.sys.sql_logins that userSelect
+// could not see from inside a user database on Azure SQL Database. Only INSTANCE users map to SQL logins;
+// contained Entra ID (EXTERNAL), WITHOUT LOGIN (NONE), and Windows (WINDOWS) principals never appear there.
+func needsLoginLookup(user *User) bool {
+	return user != nil &&
+		user.LoginName == "" &&
+		user.AuthenticationType == AuthenticationTypeInstance &&
+		len(user.sid) > 0
+}
+
+// isPermissionDenied reports whether err wraps a SQL Server permission-denied error (229).
+func isPermissionDenied(err error) bool {
+	var sqlErr mssqldb.Error
+	return errors.As(err, &sqlErr) && sqlErr.Number == sqlErrPermissionDenied
+}
+
 // fillLoginName looks up the login of a user in the server's own context. In Azure SQL Database a user
 // database does not see the logins, which live in master, so the join in userSelect finds none.
 func (c *Client) fillLoginName(ctx context.Context, user *User) error {
-	if user == nil || user.LoginName != "" || len(user.sid) == 0 || c.db == nil {
+	if !needsLoginLookup(user) || c.db == nil {
 		return nil
 	}
 	err := c.QueryRowContext(ctx, "SELECT name FROM sys.sql_logins WHERE sid = @p1", user.sid).Scan(&user.LoginName)
@@ -98,6 +120,17 @@ func (c *Client) fillLoginName(ctx context.Context, user *User) error {
 	}
 	if err != nil {
 		return fmt.Errorf("failed to look up the login of user %q: %w", user.Name, err)
+	}
+	return nil
+}
+
+// fillListLoginNames resolves missing SQL login names for users returned by ListUsers, ignoring
+// master.sys.sql_logins permission errors so non-admin principals can list database users on Azure SQL Database.
+func (c *Client) fillListLoginNames(ctx context.Context, users []User) error {
+	for i := range users {
+		if err := c.fillLoginName(ctx, &users[i]); err != nil && !isPermissionDenied(err) {
+			return err
+		}
 	}
 	return nil
 }
@@ -143,16 +176,20 @@ func (c *Client) ListUsers(ctx context.Context, databaseName string) ([]User, er
 	if err != nil {
 		return nil, fmt.Errorf("failed to list users: %w", err)
 	}
-	for i := range users {
-		if err := c.fillLoginName(ctx, &users[i]); err != nil {
-			return nil, err
-		}
+	if err := c.fillListLoginNames(ctx, users); err != nil {
+		return nil, err
 	}
 	return users, nil
 }
 
-// AuthenticationTypeNone is the authentication type of a user created WITHOUT LOGIN.
-const AuthenticationTypeNone = "NONE"
+const (
+	// AuthenticationTypeNone is the authentication type of a user created WITHOUT LOGIN.
+	AuthenticationTypeNone = "NONE"
+	// AuthenticationTypeInstance is the authentication type of a user mapped to a server SQL login.
+	AuthenticationTypeInstance = "INSTANCE"
+	// AuthenticationTypeExternal is the authentication type of an Entra ID user or group.
+	AuthenticationTypeExternal = "EXTERNAL"
+)
 
 // alterUserLoginStatement builds the statement that maps a user to another login.
 func alterUserLoginStatement(userName, loginName string) string {
