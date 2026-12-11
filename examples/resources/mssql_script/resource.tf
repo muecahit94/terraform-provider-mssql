@@ -13,13 +13,13 @@ resource "mssql_script" "example" {
 resource "mssql_script" "view" {
   database_name = mssql_database.example.name
 
-  create_script = "CREATE VIEW dbo.example_view AS SELECT 1 AS id"
+  create_script = "CREATE OR ALTER VIEW dbo.example_view AS SELECT 1 AS id"
   update_script = "CREATE OR ALTER VIEW dbo.example_view AS SELECT 1 AS id"
   delete_script = "DROP VIEW IF EXISTS dbo.example_view"
 
-  read_script = "SELECT CASE WHEN OBJECT_DEFINITION(OBJECT_ID('dbo.example_view')) LIKE '%SELECT 1 AS id%' THEN 'ok' END AS definition"
+  read_script = "SELECT CASE WHEN OBJECT_DEFINITION(OBJECT_ID('dbo.example_view')) LIKE '%SELECT 1 AS id%' THEN 'ok' END AS definition_matches"
 
   state = {
-    definition = "ok"
+    definition_matches = "ok"
   }
 }

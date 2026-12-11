@@ -32,6 +32,15 @@ func NewScriptResource() resource.Resource {
 
 type ScriptResource struct {
 	client *mssql.Client
+	// executeScript overrides the client's ExecuteScript (used by unit tests).
+	executeScript func(ctx context.Context, databaseName, script string) (map[string]string, error)
+}
+
+func (r *ScriptResource) runReadScript(ctx context.Context, databaseName, script string) (map[string]string, error) {
+	if r.executeScript != nil {
+		return r.executeScript(ctx, databaseName, script)
+	}
+	return r.client.ExecuteScript(ctx, databaseName, script)
 }
 
 type ScriptResourceModel struct {
@@ -186,7 +195,7 @@ func (r *ScriptResource) applyReadResult(ctx context.Context, data *ScriptResour
 		}
 		return true
 	}
-	actual, err := r.client.ExecuteScript(ctx, data.DatabaseName.ValueString(), data.ReadScript.ValueString())
+	actual, err := r.runReadScript(ctx, data.DatabaseName.ValueString(), data.ReadScript.ValueString())
 	if err != nil {
 		diags.AddError("Failed to execute read script", err.Error())
 		return false
